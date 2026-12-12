@@ -3938,6 +3938,12 @@ function Configuration.applyAnimations(context, encoded)
 end
 
 function Configuration.apply(context, data)
+	if type(data) == "table" and data.sharedAppearance == true then
+		if type(data.nova) ~= "table" or not context.window then return false, "Bad appearance data" end
+		local ok = pcall(Configuration.applyAppearance, context.environment, context.window, data.nova)
+		if not ok then return false, "Apply failed" end
+		return true
+	end
 	if type(data) ~= "table" or type(data.s) ~= "table" then return false, "Bad config data" end
 
 	local settings, saved = context.settings, data.s
@@ -47540,7 +47546,7 @@ function SocialFeature.safeAppearance(value)
 		local item = value[key]
 		if type(item) == "string" and item:match("^#?%x%x%x%x%x%x$") then result[key] = item end
 	end
-	for key, range in {radius = {0, 40}, textScale = {0.5, 2}, opacity = {0, 1}} do
+	for key, range in {radius = {0, 2}, textScale = {0.8, 1.3}, opacity = {0.5, 1}} do
 		local item = value[key]
 		if type(item) == "number" and item >= range[1] and item <= range[2] then result[key] = item end
 	end
@@ -47565,7 +47571,7 @@ function SocialFeature.saveSharedConfig(context, config)
 	for _, item in ipairs(list) do if type(item) == "table" then taken[item.name or ""] = true end end
 	local name, index = config.name, 1
 	while taken[name] do index += 1; name = config.name .. " (" .. index .. ")" end
-	table.insert(list, 1, {name = name, data = {v = 1, game = "mm2", s = {}, nova = config.appearance}})
+	table.insert(list, 1, {name = name, data = {v = 1, game = "mm2", s = {}, nova = config.appearance, sharedAppearance = true}})
 	local ok = pcall(function() env.writefile("PulseHubMM2_configs.json", http:JSONEncode(list)) end)
 	if ok and context.refreshConfigs then pcall(context.refreshConfigs) end
 	context.window:Notify({Title = ok and "Конфиг установлен" or "Не удалось сохранить конфиг", Text = name,
@@ -47583,6 +47589,8 @@ function SocialFeature.makeCosmetics(context)
 		local character = record.character
 		if record.hasAuras and globals.__pulseVFXClear then pcall(globals.__pulseVFXClear, character) end
 		if record.mesh then record.mesh:Destroy() end
+		if record.tag then record.tag:Destroy() end
+		for _, connection in record.tagConnections or {} do connection:Disconnect() end
 		for part, old in record.localTransparency do
 			if part.Parent then part.LocalTransparencyModifier = old end
 		end
@@ -47614,6 +47622,9 @@ function SocialFeature.makeCosmetics(context)
 			table.sort(signature)
 			table.insert(signature, tostring(data.headless == true))
 			table.insert(signature, tostring(data.korblox == true))
+			local displayName = type(data.displayName) == "string" and data.displayName or ""
+			if #displayName > 24 or displayName:find("[^A-Za-z0-9_ %-]") then displayName = "" end
+			table.insert(signature, displayName)
 			wanted[character] = true
 			local key = table.concat(signature, ",")
 			local old = active[character]
@@ -47621,6 +47632,23 @@ function SocialFeature.makeCosmetics(context)
 			if old then remove(old) end
 			local record = {character = character, key = key, localTransparency = {}}
 			active[character] = record
+			local torso = character:FindFirstChild("UpperTorso") or character:FindFirstChild("Torso")
+			if displayName ~= "" and torso and torso:IsA("BasePart") then
+				local tag = context.create("BillboardGui", {Name = "PulseDisplayName", Adornee = character:FindFirstChild("Head"),
+					Size = env.UDim2.fromOffset(168, 28), StudsOffsetWorldSpace = env.Vector3.new(0, 1.65, 0),
+					AlwaysOnTop = false, MaxDistance = 70}, character)
+				record.tag = tag
+				local label = context.create("TextLabel", {Size = env.UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+					RichText = false, Text = displayName, TextScaled = true, TextColor3 = env.Color3.new(1, 1, 1)}, tag)
+				label.FontFace = context.nova.Font.Medium()
+				context.create("UIGradient", {Color = env.ColorSequence.new(env.Color3.fromRGB(55, 142, 255), env.Color3.fromRGB(173, 82, 255))}, label)
+				local function updateVisibility()
+					tag.Enabled = torso.Transparency < 0.9 and torso.LocalTransparencyModifier < 0.9
+				end
+				record.tagConnections = {torso:GetPropertyChangedSignal("Transparency"):Connect(updateVisibility),
+					torso:GetPropertyChangedSignal("LocalTransparencyModifier"):Connect(updateVisibility)}
+				updateVisibility()
+			end
 			if data.headless == true then Appearance.setHeadless(env, character, record, true) end
 			if data.korblox == true then
 				local legNames = {"RightUpperLeg", "RightLowerLeg", "RightFoot", "Right Leg"}
@@ -47650,11 +47678,10 @@ function SocialFeature.makeCosmetics(context)
 			if not wanted[character] then remove(record); active[character] = nil end
 		end
 	end
-	local function snapshot(enabled)
-		if not enabled then return {world = ""} end
+	local function snapshot()
 		local korblox, headless
 		if globals.__pulseCosMine then korblox, headless = globals.__pulseCosMine() end
-		return {world = context.worldId, korblox = korblox == true, headless = headless == true,
+		return {world = context.worldId, displayName = context.configuration.socialDisplayName, korblox = korblox == true, headless = headless == true,
 			auras = globals.__pulseVFXMine and globals.__pulseVFXMine() or nil}
 	end
 	return {clear = clear, apply = apply, snapshot = snapshot}
@@ -47783,7 +47810,7 @@ function SocialFeature.install(context)
 	end
 	local panel = SocialFeature.makePanel(context)
 	local cosmetics = SocialFeature.makeCosmetics(context)
-	local showCosmetics = false
+
 	local history, roster, channel, input
 	local function drawMessages()
 		if not state.alive or not history then return end
@@ -47862,11 +47889,11 @@ function SocialFeature.install(context)
 	local function sync(generation)
 		local now = env.os.clock()
 		local rosterDue = now >= (state.rosterAt or 0)
-		if rosterDue and (showCosmetics or state.publishedCosmetics) then
-			local snapshot = cosmetics.snapshot(showCosmetics)
-			local sent = SocialFeature.call(context, state.server, "POST", "/appearance", state.token, snapshot)
+		if rosterDue and context.worldId ~= "" then
+			local snapshot = cosmetics.snapshot()
+			SocialFeature.call(context, state.server, "POST", "/appearance", state.token, snapshot)
 			if not state.alive or generation ~= state.generation then return false end
-			if sent then state.publishedCosmetics = showCosmetics end
+
 		end
 		local data, error, code = SocialFeature.call(context, state.server, "GET", "/sync?after=" .. tostring(state.cursor) .. "&roster=" .. (rosterDue and "1" or "0"), state.token)
 		if not state.alive or generation ~= state.generation then return false end
@@ -47876,10 +47903,21 @@ function SocialFeature.install(context)
 			return true
 		end
 		if type(data.users) == "table" then
-			state.users = data.users
+			state.users = {}
+			local seen = {}
+			for _, user in ipairs(data.users) do
+				local id = tostring(user.user_id or user.username)
+				local index = seen[id]
+				if not index then
+					state.users[#state.users + 1] = user
+					seen[id] = #state.users
+				elseif user.id == state.id or (state.users[index].id ~= state.id and user.appearance and not state.users[index].appearance) then
+					state.users[index] = user
+				end
+			end
 			state.rosterAt = now + 30
 			drawUsers()
-			if showCosmetics then cosmetics.apply(state.users) end
+			cosmetics.apply(state.users)
 		end
 		if type(data.messages) == "table" then
 			for _, message in ipairs(data.messages) do
@@ -47936,11 +47974,7 @@ function SocialFeature.install(context)
 	end
 	users:Button({Text = "Подключиться снова", Callback = connect})
 	users:Button({Text = "Отключиться", Callback = disconnect})
-	users:Toggle({Text = "Общий показ внешности", Default = false, Callback = function(enabled)
-		showCosmetics = enabled == true
-		state.rosterAt = 0
-		if not showCosmetics then cosmetics.clear() end
-	end})
+
 	channel = panel.title
 	history = create("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 5,
 		Size = env.UDim2.new(1, 0, 1, -86), CanvasSize = env.UDim2.fromOffset(0, 0),
@@ -53882,6 +53916,16 @@ function PulseApplication.create(environment, parent, versions)
 		Configuration.saveWhileCurrent({environment = environment, generation = generation,
 			settings = settings, json = http})
 	end)
+	general:Sub("UI")
+	general:Header("PulseHub")
+	local socialSettings = general:LastSection()
+	if socialSettings and socialSettings.Input then
+		socialSettings:Input({Text = "Визуальный ник", Default = settings.socialDisplayName or "", Live = true,
+			Placeholder = "До 24 символов: латиница, цифры, пробел, _ и -",
+			Callback = function(value)
+				settings.socialDisplayName = tostring(value or ""):gsub("[^A-Za-z0-9_ %-]", ""):sub(1, 24)
+			end})
+	end
 	local socialUsers = PulseTab.create(environment, hub, "Users", "users", context)
 	local stopSocial = SocialFeature.install({environment = environment, configuration = settings, http = http,
 		player = players.LocalPlayer, users = socialUsers, usersTab = socialUsers.Native, window = window, workspace = workspace, refreshConfigs = refreshSocialConfigs, players = players, worldId = game.JobId,
