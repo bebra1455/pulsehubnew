@@ -162,8 +162,7 @@ function Layout.create()
 				{key = "Sounds", label = "Sounds", Columns = 1},
 				{key = "SoundCloud", label = "SoundCloud", Columns = 1},
 			}},
-			{name = "Chat", icon = "messages-square", group = "Fun", desc = "Talk with other Pulse users", badge = "0"},
-			{name = "Pulse Users", icon = "users", group = "Fun", desc = "Join servers with other Pulse users"},
+			{name = "Users", icon = "users", group = "Fun", desc = "PulseHub users and direct messages"},
 			{name = "Mobile", icon = "smartphone", group = "System", desc = "On-screen buttons for touch"},
 			{name = "Config Hub", icon = "library", group = "System", desc = "Browse and share configs"},
 			{name = "Settings", icon = "settings", group = "System", desc = "Menu, configs and performance", subs = {
@@ -371,7 +370,7 @@ function Layout.create()
 		tabOrder = {
 			Combat = {"Murderer", "Sheriff"},
 			Economy = {"Teleport", "Farm"},
-			Fun = {"Animations", "Troll", "Music", "Chat", "Pulse Users"},
+			Fun = {"Animations", "Troll", "Music", "Users"},
 			Player = {"Visuals", "Player"},
 			System = {"Mobile", "Config Hub", "Settings", "Server"},
 		},
@@ -4099,7 +4098,11 @@ function Configuration.install(context)
 		if key:gsub("%s+", "") == "" then notify("Enter a config key", nil, "warning"); return end
 		notify("Server error 503", nil, "danger")
 	end})
-	return list
+	return function()
+		list = Configuration.loadList(environment, http)
+		if not find(selected) then selected = list[1] and list[1].name or nil end
+		refresh()
+	end
 end
 
 function Configuration.sanitize(environment, value, depth, seen)
@@ -6437,7 +6440,7 @@ function OfflineEnvironment.create(host, hostGame)
 	end
 	environment.__pulseSocialRequest = function(base, route, method, token, body)
 		assert(type(base) == "string" and #base <= 200 and base:match("^https://[%w][%w%.%-]*[%w]$"), "Invalid chat server")
-		local valid = method == "POST" and (route == "/session" or route == "/messages")
+		local valid = method == "POST" and (route == "/session" or route == "/messages" or route == "/appearance")
 			or method == "DELETE" and route == "/session"
 			or method == "GET" and type(route) == "string" and route:match("^/sync%?after=%d+&roster=[01]$")
 		assert(valid and type(nativeRequest) == "function", "Chat HTTP unavailable")
@@ -17571,7 +17574,6 @@ function Translation.create()
 			["Chams G"] = "Чамсы G",
 			["Chams R"] = "Чамсы R",
 			["Chams"] = "Чамсы",
-			["Chat"] = "Чат",
 			["Check Link"] = "Проверить ссылку",
 			["Check failed (network)."] = "Проверка не прошла (сеть).",
 			["Checking the file..."] = "Проверяю файл...",
@@ -18209,7 +18211,6 @@ function Translation.create()
 			["Pulse Hub is in beta"] = "Pulse Hub в бете",
 			["Pulse Hub is in beta:>"] = "Pulse Hub в бете:>",
 			["Pulse Hub was rebuilt almost from scratch: new menu, new aim, new ESP and a pile of new features. Pick a topic!"] = "Pulse Hub переделан почти с нуля: новое меню, новый аим, новый ESP и куча новых функций. Выбирай тему!",
-			["Pulse Users"] = "Pulse юзеры",
 			["Pulse"] = "Пульс",
 			["Purple"] = "Фиолетовый",
 			["Push Volume Now"] = "Применить громкость",
@@ -18583,7 +18584,7 @@ function Translation.create()
 			["Uploading"] = "Загрузка",
 			["Use Gradient (for target)"] = "Градиент (для цели)",
 			["Username or user ID"] = "Ник или ID игрока",
-			["Users"] = "Юзеры",
+			["Users"] = "Users",
 			["Vaporwave"] = "Вейпорвейв",
 			["Version v0.01"] = "Версия v0.01",
 			["Version"] = "Версия",
@@ -47530,14 +47531,244 @@ function SocialFeature.call(context, server, method, route, token, payload)
 	return parsed
 end
 
+SocialFeature.configPrefix = "[PulseHub UI v1]"
+
+function SocialFeature.safeAppearance(value)
+	local result = {}
+	if type(value) ~= "table" then return result end
+	for _, key in {"panel", "accent"} do
+		local item = value[key]
+		if type(item) == "string" and item:match("^#?%x%x%x%x%x%x$") then result[key] = item end
+	end
+	for key, range in {radius = {0, 40}, textScale = {0.5, 2}, opacity = {0, 1}} do
+		local item = value[key]
+		if type(item) == "number" and item >= range[1] and item <= range[2] then result[key] = item end
+	end
+	return result
+end
+
+function SocialFeature.readConfig(context, body)
+	local prefix = SocialFeature.configPrefix
+	if body:sub(1, #prefix) ~= prefix then return nil end
+	local ok, data = pcall(function() return context.http:JSONDecode(body:sub(#prefix + 1)) end)
+	if not ok or type(data) ~= "table" or type(data.name) ~= "string" then return nil end
+	local length = utf8.len(data.name)
+	if not length or length < 1 or length > 40 or data.name:find("%c") then return nil end
+	local appearance = SocialFeature.safeAppearance(data.appearance)
+	if next(appearance) then return {name = data.name, appearance = appearance} end
+end
+
+function SocialFeature.saveSharedConfig(context, config)
+	local env, http = context.environment, context.http
+	local list = Configuration.loadList(env, http)
+	local taken = {}
+	for _, item in ipairs(list) do if type(item) == "table" then taken[item.name or ""] = true end end
+	local name, index = config.name, 1
+	while taken[name] do index += 1; name = config.name .. " (" .. index .. ")" end
+	table.insert(list, 1, {name = name, data = {v = 1, game = "mm2", s = {}, nova = config.appearance}})
+	local ok = pcall(function() env.writefile("PulseHubMM2_configs.json", http:JSONEncode(list)) end)
+	if ok and context.refreshConfigs then pcall(context.refreshConfigs) end
+	context.window:Notify({Title = ok and "Конфиг установлен" or "Не удалось сохранить конфиг", Text = name,
+		Kind = ok and "success" or "danger"})
+	return ok
+end
+
+function SocialFeature.makeCosmetics(context)
+	local env = context.environment
+	local globals = env.getgenv()
+	local active = {}
+	local catalog = {}
+	for _, item in AURA_CATALOG do catalog[item.key] = true end
+	local function remove(record)
+		local character = record.character
+		if record.hasAuras and globals.__pulseVFXClear then pcall(globals.__pulseVFXClear, character) end
+		if record.mesh then record.mesh:Destroy() end
+		for part, old in record.localTransparency do
+			if part.Parent then part.LocalTransparencyModifier = old end
+		end
+		Appearance.setHeadless(env, character, record, false)
+	end
+	local function clear()
+		for character, record in active do
+			remove(record)
+			active[character] = nil
+		end
+	end
+	local function apply(users)
+		local wanted = {}
+		for _, user in ipairs(users) do
+			local data = user.appearance
+			if type(data) ~= "table" then continue end
+			local id = tonumber(user.user_id)
+			local player = id and context.players:GetPlayerByUserId(id)
+			if not player or player == context.player or player.Name ~= user.username then continue end
+			local character = player.Character
+			if not character or not character:FindFirstChild("HumanoidRootPart") or not character:FindFirstChild("Head") then continue end
+			local auras, signature = {}, {}
+			for key, value in (type(data.auras) == "table" and data.auras or {}) do
+				if catalog[key] and (value == true or type(value) == "number" and value >= 0 and value <= 4211081215) then
+					auras[key] = value
+					table.insert(signature, key .. "=" .. tostring(value))
+				end
+			end
+			table.sort(signature)
+			table.insert(signature, tostring(data.headless == true))
+			table.insert(signature, tostring(data.korblox == true))
+			wanted[character] = true
+			local key = table.concat(signature, ",")
+			local old = active[character]
+			if old and old.key == key then continue end
+			if old then remove(old) end
+			local record = {character = character, key = key, localTransparency = {}}
+			active[character] = record
+			if data.headless == true then Appearance.setHeadless(env, character, record, true) end
+			if data.korblox == true then
+				local legNames = {"RightUpperLeg", "RightLowerLeg", "RightFoot", "Right Leg"}
+				local upper = character:FindFirstChild("RightUpperLeg") or character:FindFirstChild("Right Leg")
+				if upper then
+					local part = context.create("Part", {Name = "PulseRemoteKorblox", Size = env.Vector3.new(1, 1, 1),
+						CFrame = upper.CFrame, CanCollide = false, CanQuery = false, CanTouch = false, Massless = true}, upper)
+					record.mesh = part
+					context.create("SpecialMesh", {MeshType = env.Enum.MeshType.FileMesh,
+						MeshId = "rbxassetid://9598310133", TextureId = "rbxassetid://902843398"}, part)
+					context.create("WeldConstraint", {Part0 = upper, Part1 = part}, part)
+					for _, name in legNames do
+						local leg = character:FindFirstChild(name)
+						if leg and leg:IsA("BasePart") then
+							record.localTransparency[leg] = leg.LocalTransparencyModifier
+							leg.LocalTransparencyModifier = 1
+						end
+					end
+				end
+			end
+			if next(auras) and globals.__pulseVFXApply then
+				record.hasAuras = pcall(globals.__pulseVFXApply, character, auras)
+				if globals.__pulseVFXTintFor then pcall(globals.__pulseVFXTintFor, character, auras) end
+			end
+		end
+		for character, record in active do
+			if not wanted[character] then remove(record); active[character] = nil end
+		end
+	end
+	local function snapshot(enabled)
+		if not enabled then return {world = ""} end
+		local korblox, headless
+		if globals.__pulseCosMine then korblox, headless = globals.__pulseCosMine() end
+		return {world = context.worldId, korblox = korblox == true, headless = headless == true,
+			auras = globals.__pulseVFXMine and globals.__pulseVFXMine() or nil}
+	end
+	return {clear = clear, apply = apply, snapshot = snapshot}
+end
+
+function SocialFeature.makePanel(context)
+	local env, window = context.environment, context.window
+	local size, pos = env.UDim2.fromOffset, env.Vector2.new
+	local create, theme = context.create, context.nova.Theme
+	local panel = create("Frame", {Name = "PulseHubDirectMessages", Visible = false, Active = true,
+		Size = size(360, 405), BorderSizePixel = 0, ZIndex = 100}, window.Gui)
+	theme.bind(panel, "BackgroundColor3", "Surface2")
+	context.corner(panel, 12)
+	local header = create("Frame", {Active = true, BackgroundTransparency = 1, Size = env.UDim2.new(1, -56, 0, 40)}, panel)
+	local function button(parent, caption, position, dimensions)
+		local item = create("TextButton", {Text = caption, RichText = false, TextSize = 14, BorderSizePixel = 0,
+			Position = position, Size = dimensions}, parent)
+		item.FontFace = context.nova.Font.Medium()
+		theme.bind(item, "TextColor3", "Text")
+		theme.bind(item, "BackgroundColor3", "Surface2")
+		context.corner(item, 6)
+		return item
+	end
+	local title = create("TextLabel", {Text = "", RichText = false, TextTruncate = env.Enum.TextTruncate.AtEnd,
+		TextXAlignment = env.Enum.TextXAlignment.Left, BackgroundTransparency = 1,
+		Position = size(12, 0), Size = env.UDim2.new(1, -14, 1, 0), TextSize = 15}, header)
+	title.FontFace = context.nova.Font.Medium()
+	theme.bind(title, "TextColor3", "Text")
+	local minimize = button(panel, "−", env.UDim2.new(1, -47, 0, 6), size(35, 28))
+	local body = create("Frame", {BackgroundTransparency = 1, Position = size(10, 40),
+		Size = env.UDim2.new(1, -20, 1, -51)}, panel)
+	local collapsed, expandedHeight, gesture
+	local function bounds()
+		local camera = context.workspace.CurrentCamera
+		return camera and camera.ViewportSize or pos(1024, 768)
+	end
+	local function place(x, y, width, height)
+		local screen = bounds()
+		width, height = math.min(width, screen.X), math.min(height, screen.Y)
+		panel.Position = size(math.clamp(x, 0, math.max(0, screen.X - width)), math.clamp(y, 0, math.max(0, screen.Y - height)))
+		panel.Size = size(width, height)
+	end
+	local handles = {}
+	local function collapse(value)
+		if value == collapsed then return end
+		collapsed = value
+		body.Visible = not value
+		for _, handle in handles do handle.Visible = not value end
+		minimize.Text = value and "+" or "−"
+		if value then expandedHeight = panel.Size.Y.Offset end
+		place(panel.Position.X.Offset, panel.Position.Y.Offset, panel.Size.X.Offset, value and 40 or (expandedHeight or 405))
+	end
+	minimize.MouseButton1Click:Connect(function() collapse(not collapsed) end)
+	local types = env.Enum.UserInputType
+	local function start(input, edgeX, edgeY)
+		if input.UserInputType ~= types.MouseButton1 and input.UserInputType ~= types.Touch then return end
+		if gesture then return end
+		gesture = {input = input, start = input.Position, x = panel.Position.X.Offset, y = panel.Position.Y.Offset,
+			width = panel.Size.X.Offset, height = panel.Size.Y.Offset, edgeX = edgeX, edgeY = edgeY}
+	end
+	header.InputBegan:Connect(function(input) start(input, 0, 0) end)
+	for _, edgeX in {-1, 1} do
+		for _, edgeY in {-1, 1} do
+			local handle = button(panel, "·", env.UDim2.new(edgeX == 1 and 1 or 0, edgeX == 1 and -12 or 0,
+				edgeY == 1 and 1 or 0, edgeY == 1 and -12 or 0), size(12, 12))
+			handle.ZIndex = 105
+			handles[#handles + 1] = handle
+			handle.InputBegan:Connect(function(input) start(input, edgeX, edgeY) end)
+		end
+	end
+	local inputService = context.nova.Services.UserInputService
+	local move = inputService.InputChanged:Connect(function(input)
+		local drag = gesture
+		if not drag or not panel.Visible then return end
+		if drag.input.UserInputType == types.Touch then
+			if input ~= drag.input then return end
+		elseif input.UserInputType ~= types.MouseMovement then return end
+		local delta = input.Position - drag.start
+		if drag.edgeX == 0 then place(drag.x + delta.X, drag.y + delta.Y, drag.width, drag.height); return end
+		local screen = bounds()
+		local maxWidth = math.max(1, drag.edgeX == 1 and screen.X - drag.x or drag.x + drag.width)
+		local maxHeight = math.max(1, drag.edgeY == 1 and screen.Y - drag.y or drag.y + drag.height)
+		local width = math.clamp(drag.width + delta.X * drag.edgeX, math.min(270, maxWidth), maxWidth)
+		local height = math.clamp(drag.height + delta.Y * drag.edgeY, math.min(240, maxHeight), maxHeight)
+		place(drag.x + (drag.edgeX == -1 and drag.width - width or 0),
+			drag.y + (drag.edgeY == -1 and drag.height - height or 0), width, height)
+	end)
+	local finish = inputService.InputEnded:Connect(function(input)
+		if gesture and input == gesture.input then gesture = nil end
+	end)
+	local positioned = false
+	local function open()
+		if not positioned then
+			local root = window.Root
+			local x = root.AbsolutePosition.X + root.AbsoluteSize.X + 12
+			place(x, root.AbsolutePosition.Y, 360, 405)
+			positioned = true
+		end
+		panel.Visible = true
+		collapse(false)
+	end
+	return {body = body, title = title, open = open, button = button, hide = function() panel.Visible = false end,
+		visible = function() return panel.Visible and not collapsed end,
+		destroy = function() move:Disconnect(); finish:Disconnect(); panel:Destroy() end}
+end
+
 function SocialFeature.install(context)
 	local env = context.environment
 	local state = {alive = true, generation = 0, messages = {}, users = {}, cursor = 0, target = nil, targetName = nil}
-	local chat, users = context.chat, context.users
-	chat:Header("PulseHub")
-	local status = chat:Note({Text = "Не подключено."})
-	chat:Note({Text = "Чат подключается автоматически. Если соединение не установилось, нажми «Подключиться снова»."})
-	chat:Note({Text = "При подключении ник будет виден в Pulse Users. Личные сообщения остаются в PulseHub."})
+	local users = context.users
+	users:Header("Пользователи PulseHub")
+	local status = users:Note({Text = "Не подключено."})
+	users:Note({Text = "Чат подключается автоматически. Если соединение не установилось, нажми «Подключиться снова»."})
+	users:Note({Text = "При подключении ник будет виден в Users. Личные сообщения остаются в PulseHub."})
 	local function text(value) if status and status.Parent then status.Text = tostring(value) end end
 	local function create(class, properties, owner) return context.create(class, properties, owner) end
 	local function scroll(tab, height)
@@ -47550,11 +47781,14 @@ function SocialFeature.install(context)
 	local function clear(frame)
 		for _, child in ipairs(frame:GetChildren()) do if not child:IsA("UIListLayout") then child:Destroy() end end
 	end
+	local panel = SocialFeature.makePanel(context)
+	local cosmetics = SocialFeature.makeCosmetics(context)
+	local showCosmetics = false
 	local history, roster, channel, input
 	local function drawMessages()
 		if not state.alive or not history then return end
 		clear(history)
-		channel.Text = state.target and ("ЛС: " .. tostring(state.targetName)) or "Выбери собеседника в Pulse Users"
+		channel.Text = state.target and ("ЛС: " .. tostring(state.targetName)) or "Выбери собеседника в Users"
 		local count = 0
 		for _, message in ipairs(state.messages) do
 			local recipient = message.recipient
@@ -47562,6 +47796,23 @@ function SocialFeature.install(context)
 				and ((message.sender == state.id and recipient == state.target) or (message.sender == state.target and recipient == state.id))
 			if not visible then continue end
 			count += 1
+			local attachment = SocialFeature.readConfig(context, message.body)
+			if attachment then
+				local card = panel.button(history, tostring(message.username) .. ": " .. attachment.name .. "  |  Установить",
+					env.UDim2.fromOffset(0, 0), env.UDim2.new(1, -8, 0, 32))
+				card.LayoutOrder = count
+				card.TextTruncate = env.Enum.TextTruncate.AtEnd
+				card.MouseButton1Click:Connect(function()
+					state.installed = state.installed or {}
+					if state.installed[message.id] then return end
+					if SocialFeature.saveSharedConfig(context, attachment) then
+						state.installed[message.id] = true
+						card.Text = attachment.name .. "  |  Установлен"
+					end
+				end)
+				if state.installed and state.installed[message.id] then card.Text = attachment.name .. "  |  Установлен" end
+				continue
+			end
 			local label = create("TextLabel", {Size = env.UDim2.new(1, -8, 0, 0), AutomaticSize = env.Enum.AutomaticSize.Y,
 				BackgroundTransparency = 1, TextWrapped = true, RichText = false, TextSize = 13,
 				TextXAlignment = env.Enum.TextXAlignment.Left, LayoutOrder = count,
@@ -47578,7 +47829,7 @@ function SocialFeature.install(context)
 		if input and state.target ~= id then input.Text = "" end
 		state.target, state.targetName = id, name
 		drawMessages()
-		context.window:SelectTab(context.hub.NovaTabs.Chat)
+		panel.open()
 	end
 	local function drawUsers()
 		if not roster then return end
@@ -47596,10 +47847,11 @@ function SocialFeature.install(context)
 		end
 	end
 	local function resetLocal()
+		cosmetics.clear()
 		state.generation += 1
 		state.token, state.id, state.connecting, state.sending = nil, nil, false, false
 		state.messages, state.users, state.cursor, state.target, state.targetName = {}, {}, 0, nil, nil
-		if state.alive then drawMessages(); drawUsers() end
+		if state.alive then panel.hide(); drawMessages(); drawUsers() end
 	end
 	local function disconnect()
 		local token, server = state.token, state.server
@@ -47610,6 +47862,12 @@ function SocialFeature.install(context)
 	local function sync(generation)
 		local now = env.os.clock()
 		local rosterDue = now >= (state.rosterAt or 0)
+		if rosterDue and (showCosmetics or state.publishedCosmetics) then
+			local snapshot = cosmetics.snapshot(showCosmetics)
+			local sent = SocialFeature.call(context, state.server, "POST", "/appearance", state.token, snapshot)
+			if not state.alive or generation ~= state.generation then return false end
+			if sent then state.publishedCosmetics = showCosmetics end
+		end
 		local data, error, code = SocialFeature.call(context, state.server, "GET", "/sync?after=" .. tostring(state.cursor) .. "&roster=" .. (rosterDue and "1" or "0"), state.token)
 		if not state.alive or generation ~= state.generation then return false end
 		if not data then
@@ -47617,7 +47875,12 @@ function SocialFeature.install(context)
 			if code == 401 then resetLocal(); return false end
 			return true
 		end
-		if type(data.users) == "table" then state.users = data.users; state.rosterAt = now + 30; drawUsers() end
+		if type(data.users) == "table" then
+			state.users = data.users
+			state.rosterAt = now + 30
+			drawUsers()
+			if showCosmetics then cosmetics.apply(state.users) end
+		end
 		if type(data.messages) == "table" then
 			for _, message in ipairs(data.messages) do
 				if type(message.id) == "number" and message.id > state.cursor and type(message.body) == "string" then
@@ -47666,42 +47929,81 @@ function SocialFeature.install(context)
 					if updated and updated ~= state.server then disconnect(); connect(); break end
 				end
 				local current = context.window.Current
-				local visible = current == context.hub.NovaTabs.Chat or current == context.hub.NovaTabs["Pulse Users"]
+				local visible = panel.visible() or current == context.usersTab
 				env.task.wait(visible and 5 or 20)
 			end
 		end)
 	end
-	chat:Button({Text = "Подключиться снова", Callback = connect})
-	chat:Button({Text = "Отключиться", Callback = disconnect})
-	chat:Header("Переписка")
-	channel = chat:Note({Text = "Выбери собеседника в Pulse Users"})
-	history = scroll(chat, 300)
-	input = create("TextBox", {Size = env.UDim2.new(1, 0, 0, 72), Text = "", PlaceholderText = "Сообщение (до 500 символов)",
+	users:Button({Text = "Подключиться снова", Callback = connect})
+	users:Button({Text = "Отключиться", Callback = disconnect})
+	users:Toggle({Text = "Общий показ внешности", Default = false, Callback = function(enabled)
+		showCosmetics = enabled == true
+		state.rosterAt = 0
+		if not showCosmetics then cosmetics.clear() end
+	end})
+	channel = panel.title
+	history = create("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 5,
+		Size = env.UDim2.new(1, 0, 1, -86), CanvasSize = env.UDim2.fromOffset(0, 0),
+		AutomaticCanvasSize = env.Enum.AutomaticSize.Y}, panel.body)
+	create("UIListLayout", {Padding = env.UDim.new(0, 6), SortOrder = env.Enum.SortOrder.LayoutOrder}, history)
+	input = create("TextBox", {Position = env.UDim2.new(0, 0, 1, -78), Size = env.UDim2.new(1, 0, 0, 42),
+		Text = "", PlaceholderText = "Сообщение (до 500 символов)",
 		ClearTextOnFocus = false, MultiLine = true, TextWrapped = true, RichText = false, TextSize = 14,
-		TextXAlignment = env.Enum.TextXAlignment.Left}, chat:Container())
+		TextXAlignment = env.Enum.TextXAlignment.Left}, panel.body)
 	input.FontFace = context.nova.Font.Medium()
 	context.nova.Theme.bind(input, "TextColor3", "Text")
 	context.nova.Theme.bind(input, "BackgroundColor3", "Surface2")
-	chat:Button({Text = "Отправить", Callback = function()
+		local sendButton = panel.button(panel.body, "Отправить", env.UDim2.new(0.5, 3, 1, -31), env.UDim2.new(0.5, -3, 0, 30))
+	local configButton = panel.button(panel.body, "Поделиться конфигом", env.UDim2.new(0, 0, 1, -31), env.UDim2.new(0.5, -3, 0, 30))
+	local picker = create("ScrollingFrame", {Visible = false, Active = true, BorderSizePixel = 0, ScrollBarThickness = 4,
+		Size = env.UDim2.new(1, 0, 1, -38), CanvasSize = env.UDim2.fromOffset(0, 0), ZIndex = 5,
+		AutomaticCanvasSize = env.Enum.AutomaticSize.Y}, panel.body)
+	context.nova.Theme.bind(picker, "BackgroundColor3", "Surface2")
+	create("UIListLayout", {Padding = env.UDim.new(0, 4), SortOrder = env.Enum.SortOrder.LayoutOrder}, picker)
+	local function send(draft, clearDraft)
 		if not state.token then if not state.connecting then connect() end; return end
 		if state.sending then return end
-		local draft = input.Text
+		if type(draft) ~= "string" then return end
 		local length = utf8.len(draft)
 		if not length or length > 500 or not draft:find("%S") then text("Сообщение должно содержать от 1 до 500 символов"); return end
 		local target, token, server, generation = state.target, state.token, state.server, state.generation
-		if type(target) ~= "string" or target == "" then text("Выбери собеседника в Pulse Users"); return end
+		if type(target) ~= "string" or target == "" then text("Выбери собеседника в Users"); return end
 		state.sending = true
 		env.task.spawn(function()
 			local data, error = SocialFeature.call(context, server, "POST", "/messages", token, {recipient = target, text = draft})
 			if not state.alive or generation ~= state.generation then return end
 			state.sending = false
 			if data then
-				if state.target == target and input.Text == draft then input.Text = "" end
+				if clearDraft and state.target == target and input.Text == draft then input.Text = "" end
 				text("Отправлено")
 			else text(error) end
 		end)
-	end})
-	users:Header("Пользователи PulseHub")
+	end
+	sendButton.MouseButton1Click:Connect(function() send(input.Text, true) end)
+	configButton.MouseButton1Click:Connect(function()
+		if picker.Visible then picker.Visible = false; return end
+		clear(picker)
+		local selectedTarget = state.target
+		for index, item in ipairs(Configuration.loadList(env, context.http)) do
+			if type(item) ~= "table" or type(item.data) ~= "table" then continue end
+			local name = item.name
+			local length = type(name) == "string" and utf8.len(name)
+			local appearance = SocialFeature.safeAppearance(item.data.nova)
+			if not length or length < 1 or length > 40 or name:find("%c") or not next(appearance) then continue end
+			local row = panel.button(picker, name, env.UDim2.fromOffset(0, 0), env.UDim2.new(1, -6, 0, 30))
+			row.LayoutOrder, row.ZIndex = index, 6
+			row.MouseButton1Click:Connect(function()
+				picker.Visible = false
+				if selectedTarget ~= state.target then return end
+				send(SocialFeature.configPrefix .. context.http:JSONEncode({name = name, appearance = appearance}), false)
+			end)
+		end
+		if #picker:GetChildren() == 1 then
+			context.window:Notify({Title = "Нет сохранённых конфигов оформления", Kind = "warning"})
+			return
+		end
+		picker.Visible = true
+	end)
 	users:Note({Text = "Здесь подключённые пользователи этого сервера чата. Ники передаются клиентами и не подтверждены Roblox. Нажми на пользователя для ЛС."})
 	roster = scroll(users, 360)
 	drawMessages()
@@ -47709,6 +48011,7 @@ function SocialFeature.install(context)
 	return function()
 		state.alive = false
 		disconnect()
+		panel.destroy()
 	end
 end
 
@@ -53565,7 +53868,7 @@ function PulseApplication.create(environment, parent, versions)
 		assetService = game:GetService("AssetService"), storage = game:GetService("ReplicatedStorage"), workspace = workspace,
 		runService = runService, window = window, translation = translation, connect = connect, setters = context.setters})
 	AnimationFeature.controls(animationState)
-	Configuration.install({environment = environment, http = http, section = general, settings = settings,
+	local refreshSocialConfigs = Configuration.install({environment = environment, http = http, section = general, settings = settings,
 		setters = context.setters, applyHooks = context.applyHooks, applyState = context.applyState,
 		window = window, translation = translation, weaponSkins = weaponSkins,
 		preset = globals.__pulseBakedCfg, inputService = inputService,
@@ -53579,10 +53882,9 @@ function PulseApplication.create(environment, parent, versions)
 		Configuration.saveWhileCurrent({environment = environment, generation = generation,
 			settings = settings, json = http})
 	end)
-	local socialChat = PulseTab.create(environment, hub, "Chat", "messages-square", context)
-	local socialUsers = PulseTab.create(environment, hub, "Pulse Users", "users", context)
+	local socialUsers = PulseTab.create(environment, hub, "Users", "users", context)
 	local stopSocial = SocialFeature.install({environment = environment, configuration = settings, http = http,
-		player = players.LocalPlayer, chat = socialChat, users = socialUsers, hub = hub, window = window,
+		player = players.LocalPlayer, users = socialUsers, usersTab = socialUsers.Native, window = window, workspace = workspace, refreshConfigs = refreshSocialConfigs, players = players, worldId = game.JobId,
 		nova = nova, create = create, corner = nova.U.corner, isAlive = function() return not window.Destroyed end})
 	window.OnDestroy = function()
 		hub.dead = true
