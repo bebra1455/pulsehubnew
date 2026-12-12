@@ -6430,6 +6430,11 @@ function OfflineEnvironment.create(host, hostGame)
 		local http = lookup("http")
 		nativeRequest = type(syn) == "table" and syn.request or type(http) == "table" and http.request or nil
 	end
+	-- The only online exception: explicit chat requests to the configured HTTPS service.
+	environment.__pulseResolveTunnel = function(domain)
+		assert(type(domain) == "string" and #domain <= 63 and domain:match("^[a-z0-9][a-z0-9%-]*$"), "Invalid DNS name")
+		return nativeRequest({Url = "https://dns.google/resolve?type=TXT&name=" .. domain .. ".duckdns.org", Method = "GET", Timeout = 10})
+	end
 	environment.__pulseSocialRequest = function(base, route, method, token, body)
 		assert(type(base) == "string" and #base <= 200 and base:match("^https://[%w][%w%.%-]*[%w]$"), "Invalid chat server")
 		local valid = method == "POST" and (route == "/session" or route == "/messages")
@@ -47487,7 +47492,24 @@ end
 end -- AnimationFeature private scope
 
 local SocialFeature = {}
-SocialFeature.defaultServer = "https://pulsehub-social.pages.dev"
+SocialFeature.defaultServer = "https://8febf74da58386.app.lhr.life"
+
+SocialFeature.discoveryDomain = "pulsehub"
+
+function SocialFeature.resolveServer(context)
+	if not SocialFeature.discoveryDomain then return SocialFeature.defaultServer end
+	local ok, address = pcall(function()
+		local reply = context.environment.__pulseResolveTunnel(SocialFeature.discoveryDomain)
+		local record = context.http:JSONDecode(reply.Body or reply.body)
+		for _, answer in ipairs(record.Answer or {}) do
+			if answer.type == 16 and type(answer.data) == "string" then
+				local candidate = (answer.data:match('^"(.-)"$') or answer.data):match("^https://[a-z0-9%-]+%.app%.lhr%.life$")
+				if candidate then return candidate end
+			end
+		end
+	end)
+	if ok then return address end
+end
 
 function SocialFeature.address(value)
 	local base = tostring(value or ""):match("^%s*(.-)%s*$"):gsub("/+$", "")
@@ -47514,6 +47536,8 @@ function SocialFeature.install(context)
 	local chat, users = context.chat, context.users
 	chat:Header("PulseHub")
 	local status = chat:Note({Text = "Не подключено."})
+	chat:Note({Text = "Чат подключается автоматически. Если соединение не установилось, нажми «Подключиться снова»."})
+	chat:Note({Text = "При подключении ник будет виден в Pulse Users. Личные сообщения остаются в PulseHub."})
 	local function text(value) if status and status.Parent then status.Text = tostring(value) end end
 	local function create(class, properties, owner) return context.create(class, properties, owner) end
 	local function scroll(tab, height)
@@ -47530,12 +47554,11 @@ function SocialFeature.install(context)
 	local function drawMessages()
 		if not state.alive or not history then return end
 		clear(history)
-		channel.Text = state.target and ("ЛС: " .. tostring(state.targetName)) or "Общий канал PulseHub"
+		channel.Text = state.target and ("ЛС: " .. tostring(state.targetName)) or "Выбери собеседника в Pulse Users"
 		local count = 0
 		for _, message in ipairs(state.messages) do
 			local recipient = message.recipient
-			local public = recipient == nil or recipient == context.httpNull
-			local visible = not state.target and public or state.target and not public
+			local visible = state.target ~= nil and type(recipient) == "string"
 				and ((message.sender == state.id and recipient == state.target) or (message.sender == state.target and recipient == state.id))
 			if not visible then continue end
 			count += 1
@@ -47552,6 +47575,7 @@ function SocialFeature.install(context)
 		end
 	end
 	local function selectTarget(id, name)
+		if input and state.target ~= id then input.Text = "" end
 		state.target, state.targetName = id, name
 		drawMessages()
 		context.window:SelectTab(context.hub.NovaTabs.Chat)
@@ -47611,11 +47635,19 @@ function SocialFeature.install(context)
 	end
 	local function connect()
 		if not state.alive or not context.isAlive() or state.token or state.connecting then return end
-		local server = SocialFeature.defaultServer
 		state.connecting = true
 		local generation = state.generation
 		text("Подключение…")
 		env.task.spawn(function()
+			local server = SocialFeature.resolveServer(context)
+			if not state.alive or generation ~= state.generation then return end
+			while not server and SocialFeature.discoveryDomain do
+				text("Адрес чата пока недоступен")
+				env.task.wait(15)
+				if not state.alive or generation ~= state.generation then return end
+				server = SocialFeature.resolveServer(context)
+			end
+			if not server then state.connecting = false; text("Адрес чата пока недоступен"); return end
 			local data, error = SocialFeature.call(context, server, "POST", "/session", nil,
 				{username = context.player.Name, userId = tostring(context.player.UserId), version = "PulseHub-social-1"})
 			if not state.alive or generation ~= state.generation then
@@ -47627,6 +47659,12 @@ function SocialFeature.install(context)
 			state.token, state.id, state.server, state.rosterAt = data.token, data.id, server, 0
 			while state.alive and generation == state.generation and state.token and context.isAlive() do
 				if not sync(generation) then break end
+				if SocialFeature.discoveryDomain and env.os.clock() >= (state.discoveryAt or 0) then
+					state.discoveryAt = env.os.clock() + 30
+					local updated = SocialFeature.resolveServer(context)
+					if not state.alive or generation ~= state.generation then break end
+					if updated and updated ~= state.server then disconnect(); connect(); break end
+				end
 				local current = context.window.Current
 				local visible = current == context.hub.NovaTabs.Chat or current == context.hub.NovaTabs["Pulse Users"]
 				env.task.wait(visible and 5 or 20)
@@ -47635,9 +47673,8 @@ function SocialFeature.install(context)
 	end
 	chat:Button({Text = "Подключиться снова", Callback = connect})
 	chat:Button({Text = "Отключиться", Callback = disconnect})
-	chat:Button({Text = "Общий канал PulseHub", Callback = function() selectTarget(nil, nil) end})
 	chat:Header("Переписка")
-	channel = chat:Note({Text = "Общий канал PulseHub"})
+	channel = chat:Note({Text = "Выбери собеседника в Pulse Users"})
 	history = scroll(chat, 300)
 	input = create("TextBox", {Size = env.UDim2.new(1, 0, 0, 72), Text = "", PlaceholderText = "Сообщение (до 500 символов)",
 		ClearTextOnFocus = false, MultiLine = true, TextWrapped = true, RichText = false, TextSize = 14,
@@ -47652,18 +47689,20 @@ function SocialFeature.install(context)
 		local length = utf8.len(draft)
 		if not length or length > 500 or not draft:find("%S") then text("Сообщение должно содержать от 1 до 500 символов"); return end
 		local target, token, server, generation = state.target, state.token, state.server, state.generation
+		if type(target) ~= "string" or target == "" then text("Выбери собеседника в Pulse Users"); return end
 		state.sending = true
 		env.task.spawn(function()
 			local data, error = SocialFeature.call(context, server, "POST", "/messages", token, {recipient = target, text = draft})
 			if not state.alive or generation ~= state.generation then return end
 			state.sending = false
 			if data then
-				if input.Text == draft then input.Text = "" end
+				if state.target == target and input.Text == draft then input.Text = "" end
 				text("Отправлено")
 			else text(error) end
 		end)
 	end})
 	users:Header("Пользователи PulseHub")
+	users:Note({Text = "Здесь подключённые пользователи этого сервера чата. Ники передаются клиентами и не подтверждены Roblox. Нажми на пользователя для ЛС."})
 	roster = scroll(users, 360)
 	drawMessages()
 	connect()
